@@ -1,0 +1,265 @@
+name: Device regression (temporary)
+on:
+  push:
+    branches: ['test/playlist-order-regression-20261216']
+    paths: ['.github/workflows/device-regression-temporary.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+      - name: Exact NDK and debug signing
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/27.0.12077973"
+          if [ ! -f "$NDK/source.properties" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+            test -x "$SDKMANAGER"
+            timeout 300 "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install 'ndk;27.0.12077973'
+          fi
+          grep -F '27.0.12077973' "$NDK/source.properties"
+          grep -F 'ndkVersion = "27.0.12077973"' app/build.gradle.kts
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+      - name: Add device test fixtures only in runner checkout
+        run: |
+          cat > app/src/androidTest/kotlin/com/mochyy/mochymusic/db/PlaylistDeviceRegressionTest.kt <<'KOTLIN'
+          package com.mochyy.mochymusic.db
+          
+          import android.content.Context
+          import android.os.SystemClock
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.room.Room
+          import androidx.test.core.app.ApplicationProvider
+          import androidx.test.ext.junit.runners.AndroidJUnit4
+          import androidx.test.platform.app.InstrumentationRegistry
+          import com.mochyy.mochymusic.db.entities.PlaylistEntity
+          import com.mochyy.mochymusic.db.entities.PlaylistSongMap
+          import com.mochyy.mochymusic.db.entities.SongEntity
+          import com.mochyy.mochymusic.ui.screens.playlist.PlaylistOrderDrag
+          import com.mochyy.mochymusic.ui.screens.playlist.PlaylistOrderRow
+          import java.io.File
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import org.junit.After
+          import org.junit.Assert.*
+          import org.junit.Before
+          import org.junit.Test
+          import org.junit.runner.RunWith
+          
+          @RunWith(AndroidJUnit4::class)
+          class PlaylistDeviceRegressionTest {
+              private lateinit var room: InternalDatabase
+              private lateinit var db: MusicDatabase
+              private val playlist = "test-playlist"
+              private val other = "test-other"
+              @Before fun setup() {
+                  room = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), InternalDatabase::class.java)
+                      .allowMainThreadQueries().build()
+                  db = MusicDatabase(room)
+                  db.insert(PlaylistEntity(id = playlist, name = "Synthetic", isLocal = true))
+                  db.insert(PlaylistEntity(id = other, name = "Unaffected", isLocal = true))
+                  listOf("a", "hidden", "b", "c").forEach {
+                      db.insert(SongEntity(id = it, title = it, duration = 5, isLocal = true))
+                  }
+                  listOf("a", "hidden", "b", "a", "c").forEachIndexed { index, id ->
+                      db.insert(PlaylistSongMap(playlistId = playlist, songId = id, position = index, setVideoId = "entry$index"))
+                  }
+                  db.insert(PlaylistSongMap(playlistId = other, songId = "b", position = 0))
+              }
+              @After fun cleanup() = room.close()
+              private fun maps() = db.playlistSongsBlocking(playlist).map { it.map }
+              private fun move(from: Int, to: Int, expected: List<Int>) {
+                  val before = maps()
+                  val visible = before.filter { it.songId != "hidden" }.map { it.id }
+                  val final = visible.toMutableList()
+                  val moved = final.removeAt(from)
+                  final.add(to, moved)
+                  val drag = PlaylistOrderDrag(visible, moved)
+                  val otherBefore = db.playlistSongsBlocking(other).map { it.map }
+                  val coordinates = db.playlistTransaction {
+                      val current = maps()
+                      val resolved = drag.resolve(final, current.map { PlaylistOrderRow(it.id, it.position) })
+                          ?: throw AssertionError("Real Room snapshot rejected")
+                      db.move(playlist, resolved.first, resolved.second)
+                      resolved
+                  }
+                  assertNotEquals(coordinates.first, coordinates.second)
+                  val after = maps()
+                  assertEquals(expected.map { before[it].id }, after.map { it.id })
+                  assertEquals(after.indices.toList(), after.map { it.position })
+                  assertEquals(before.map { it.copy(position = 0) }.toSet(), after.map { it.copy(position = 0) }.toSet())
+                  assertEquals(otherBefore, db.playlistSongsBlocking(other).map { it.map })
+              }
+              @Test fun dragUpAcrossHiddenTrackAndDuplicate() = move(3, 0, listOf(4, 0, 1, 2, 3))
+              @Test fun dragDownAcrossHiddenTrackAndDuplicate() = move(0, 3, listOf(1, 2, 3, 4, 0))
+              @Test fun staleVisibleSnapshotIsRejectedWithoutMutation() {
+                  val before = maps()
+                  val visible = before.filter { it.songId != "hidden" }.map { it.id }
+                  val drag = PlaylistOrderDrag(visible, visible.first())
+                  val final = visible.drop(1) + visible.first()
+                  db.move(playlist, 0, 2)
+                  val changed = maps()
+                  assertNull(drag.resolve(final, changed.map { PlaylistOrderRow(it.id, it.position) }))
+                  assertEquals(changed, maps())
+              }
+          }
+          
+          @RunWith(AndroidJUnit4::class)
+          class SyntheticAudioRegressionTest {
+              @Test fun decodePlayPauseAndSeekGeneratedPcm() {
+                  val context = ApplicationProvider.getApplicationContext<Context>()
+                  val instrumentation = InstrumentationRegistry.getInstrumentation()
+                  val file = File(context.cacheDir, "mochy-ci-synthetic.wav")
+                  val rate = 16000
+                  val samples = rate * 6
+                  val buffer = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                  buffer.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36 + samples * 2)
+                  buffer.put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
+                  buffer.putShort(1).putShort(1).putInt(rate).putInt(rate * 2).putShort(2).putShort(16)
+                  buffer.put("data".toByteArray(Charsets.US_ASCII)).putInt(samples * 2)
+                  repeat(samples) { i -> buffer.putShort((kotlin.math.sin(2 * Math.PI * 440 * i / rate) * 3000).toInt().toShort()) }
+                  file.writeBytes(buffer.array())
+                  lateinit var player: ExoPlayer
+                  var created = false
+                  fun <T> main(block: () -> T): T {
+                      var result: Result<T>? = null
+                      instrumentation.runOnMainSync { result = runCatching(block) }
+                      return result!!.getOrThrow()
+                  }
+                  fun waitFor(label: String, predicate: () -> Boolean) {
+                      val until = SystemClock.elapsedRealtime() + 15000
+                      while (SystemClock.elapsedRealtime() < until) {
+                          if (main { player.playerError?.let { throw AssertionError("Playback error", it) }; predicate() }) return
+                          SystemClock.sleep(100)
+                      }
+                      fail("Timed out: $label")
+                  }
+                  try {
+                      main { player = ExoPlayer.Builder(context).build(); created = true }
+                      main { player.setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(file))); player.prepare() }
+                      waitFor("ready") { player.playbackState == Player.STATE_READY }
+                      assertTrue(main { player.duration } in 5900L..6100L)
+                      main { player.play() }
+                      waitFor("position advances") { player.currentPosition >= 300L }
+                      main { player.pause() }
+                      waitFor("paused") { !player.isPlaying }
+                      val paused = main { player.currentPosition }
+                      SystemClock.sleep(350)
+                      assertTrue(kotlin.math.abs(main { player.currentPosition } - paused) < 200)
+                      main { player.seekTo(3000L) }
+                      waitFor("seek") { player.currentPosition in 2900L..3100L && player.playbackState == Player.STATE_READY }
+                      main { player.play() }
+                      waitFor("end") { player.playbackState == Player.STATE_ENDED }
+                  } finally {
+                      if (created) main { player.release() }
+                      file.delete()
+                  }
+              }
+          }
+          KOTLIN
+      - name: Compile Kotlin and build matching universal application and instrumentation APKs
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:compileArm64FossDebugKotlin :app:assembleUniversalFossDebug :app:assembleUniversalFossDebugAndroidTest --no-configuration-cache --console=plain
+          mkdir -p /tmp/device-apks
+          mapfile -t APP < <(find app/build/outputs/apk/universalFoss/debug -name '*.apk')
+          mapfile -t TEST < <(find app/build/outputs/apk/androidTest -name '*.apk' -path '*universalFoss*')
+          test "${#APP[@]}" = 1
+          test "${#TEST[@]}" = 1
+          cp "${APP[0]}" /tmp/device-apks/app.apk
+          cp "${TEST[0]}" /tmp/device-apks/tests.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator-apks
+          path: /tmp/device-apks/
+          retention-days: 2
+          if-no-files-found: error
+  device:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 35]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: emulator-apks
+          path: apks
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Prepare emulator test script
+        run: |
+          cat > device-test.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p results
+          trap 'adb logcat -b crash -d > results/crash.txt || true; adb shell dumpsys activity activities > results/activities.txt || true' EXIT
+          pkg=com.mochy.mochymusic.debug
+          adb shell getprop ro.build.version.sdk
+          adb shell getprop ro.product.cpu.abi
+          adb install -r apks/app.apk
+          adb install -r -t apks/tests.apk
+          adb shell svc wifi disable || true
+          adb shell svc data disable || true
+          adb shell pm list instrumentation | tee results/instrumentation.txt
+          runner="$(sed -n "s/^instrumentation:\([^ ]*\) (target=$pkg).*/\1/p" results/instrumentation.txt | tr -d '\r')"
+          test -n "$runner"
+          adb shell am instrument -w -r "$runner" | tr -d '\r' | tee results/tests.txt
+          grep -Eq '^OK \([0-9]+ tests?\)' results/tests.txt
+          ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' results/tests.txt
+          adb shell am force-stop "$pkg"
+          adb logcat -c
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$pkg" | tee results/start.txt
+          grep -q 'Status: ok' results/start.txt
+          sleep 8
+          adb shell pidof "$pkg"
+          adb shell input keyevent KEYCODE_HOME
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$pkg"
+          sleep 3
+          adb shell pidof "$pkg"
+          adb logcat -b crash -d > results/crash.txt
+          if grep -F "Process: $pkg," results/crash.txt; then echo 'App crash detected'; exit 1; fi
+          echo 'Application installation, instrumentation, cold launch and resume passed'
+          SCRIPT
+          chmod +x device-test.sh
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          emulator-boot-timeout: 600
+          script: ./device-test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: device-api-${{ matrix.api }}-results
+          path: results/
+          retention-days: 3
+          if-no-files-found: ignore
