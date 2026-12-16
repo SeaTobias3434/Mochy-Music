@@ -13,8 +13,20 @@ jobs:
   regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    name: regression (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            ref: '2961b853b937c99aef86232406f4e6ec9fb68255'
+          - variant: patched
+            ref: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -22,28 +34,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-disabled: true
-      - name: Prepare Android NDK (exact version preferred)
+      - name: Install and verify exact project NDK (no fallback)
         run: |
           set -euo pipefail
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls -l "$ANDROID_HOME/ndk"
-          if [ -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties" ]; then
-            echo "Required NDK is already installed."
-          else
-            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-            if [ ! -x "$SDKMANAGER" ]; then
-              SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
-            fi
-            if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
-              timeout 300 "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install 'ndk;27.0.12077973' || true
-            fi
-            if [ ! -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties" ]; then
-              test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties"
-              echo "::warning::Exact NDK unavailable; using preinstalled 27.3.13750724 only in this runner checkout for Kotlin validation, not changing the Git repository."
-              sed -i 's/ndkVersion = "27.0.12077973"/ndkVersion = "27.3.13750724"/' app/build.gradle.kts
-              grep 'ndkVersion =' app/build.gradle.kts
-            fi
+          NDK="$ANDROID_HOME/ndk/27.0.12077973"
+          if [ ! -f "$NDK/source.properties" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+            test -x "$SDKMANAGER"
+            timeout 300 "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install 'ndk;27.0.12077973'
           fi
+          grep -Eq 'Pkg.Revision[[:space:]]*=[[:space:]]*27\.0\.12077973' "$NDK/source.properties"
+          grep 'ndkVersion =' app/build.gradle.kts
+          grep -F 'ndkVersion = "27.0.12077973"' app/build.gradle.kts
+          cat "$NDK/source.properties"
       - name: Prepare debug keystore
         run: |
           mkdir -p ~/.android
@@ -51,17 +54,44 @@ jobs:
             keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
       - name: Compile arm64 FOSS debug Kotlin
+        id: compile
         run: |
           chmod +x gradlew
           ./gradlew :app:compileArm64FossDebugKotlin --no-configuration-cache --console=plain
       - name: Run arm64 FOSS debug JVM tests
         run: ./gradlew :app:testArm64FossDebugUnitTest --no-configuration-cache --console=plain
+      - name: Assemble patched exact-NDK debug APK even if unit tests fail
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.variant == 'patched' }}
+        id: apk
+        run: ./gradlew :app:assembleArm64FossDebug --no-configuration-cache --console=plain
+      - name: Save patched debug APK
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playlist-arm64-foss-debug
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 3
       - name: Report test failures
-        if: failure()
+        if: always()
         run: |
-          if [ -d app/build/test-results ]; then
-            find app/build/test-results -name '*.xml' -exec grep -H -E 'testsuite|failure' {} \; || true
-          fi
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          totals = dict(tests=0, failures=0, errors=0, skipped=0)
+          files = sorted(pathlib.Path('app/build/test-results').rglob('TEST-*.xml'))
+          if not files:
+              print("NO TEST XML: infrastructure or compilation failure possible")
+          for file in files:
+              suite = ET.parse(file).getroot()
+              for key in totals:
+                  totals[key] += int(suite.get(key, '0'))
+              for case in suite.findall('testcase'):
+                  for kind in ('failure', 'error'):
+                      failure = case.find(kind)
+                      if failure is not None:
+                          print(f"FAIL {case.get('classname')}::{case.get('name')}: {failure.get('type')} {failure.get('message')}")
+          print("TOTAL", totals)
+          PY
   standalone-kotlin:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
