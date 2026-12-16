@@ -1,0 +1,36 @@
+name: Playlist order regression (temporary)
+
+on:
+  push:
+    branches:
+      - 'test/playlist-order-regression-20261216'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+      - name: Compile arm64 FOSS debug Kotlin
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:compileArm64FossDebugKotlin --no-configuration-cache --console=plain
+      - name: Run arm64 FOSS debug JVM tests
+        run: ./gradlew :app:testArm64FossDebugUnitTest --no-configuration-cache --console=plain
+      - name: Report test failures
+        if: failure()
+        run: |
+          if [ -d app/build/test-results ]; then
+            find app/build/test-results -name '*.xml' -exec grep -H -E 'testsuite|failure' {} \; || true
+          fi
