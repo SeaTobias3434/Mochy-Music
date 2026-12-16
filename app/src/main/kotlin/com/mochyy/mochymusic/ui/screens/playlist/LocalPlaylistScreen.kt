@@ -402,41 +402,66 @@ fun LocalPlaylistScreen(
     LaunchedEffect(query.text) {
         if (isSearching) lazyListState.scrollToItem(0)
     }
-    var dragInfo by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var dragInfo by remember { mutableStateOf<PlaylistOrderDrag?>(null) }
+    var savingOrder by remember { mutableStateOf(false) }
     val reorderableState = rememberReorderableLazyListState(
         lazyListState = lazyListState,
         scrollThresholdPadding = LocalPlayerAwareWindowInsets.current.asPaddingValues()
     ) { from, to ->
-        if (to.index >= headerItems && from.index >= headerItems) {
-            val currentDragInfo = dragInfo
-            dragInfo = if (currentDragInfo == null) {
-                (from.index - headerItems) to (to.index - headerItems)
-            } else {
-                currentDragInfo.first to (to.index - headerItems)
+        val fromIndex = from.index - headerItems
+        val toIndex = to.index - headerItems
+        if (!savingOrder && fromIndex in mutableSongs.indices && toIndex in mutableSongs.indices) {
+            val movedRowId = mutableSongs[fromIndex].map.id
+            val drag = dragInfo ?: PlaylistOrderDrag(mutableSongs.map { it.map.id }, movedRowId)
+            if (drag.movedRowId == movedRowId) {
+                dragInfo = drag
+                mutableSongs.move(fromIndex, toIndex)
             }
-            mutableSongs.move(from.index - headerItems, to.index - headerItems)
         }
     }
 
     LaunchedEffect(reorderableState.isAnyItemDragging) {
         if (!reorderableState.isAnyItemDragging) {
-            dragInfo?.let { (from, to) ->
-                val browseId = viewModel.playlist.value?.playlist?.browseId
-                // capture moved song and its new successor from the already-reordered UI list before mutating DB
-                val movedSetVideoId = mutableSongs.getOrNull(to)?.map?.setVideoId
-                val successorSetVideoId = mutableSongs.getOrNull(to + 1)?.map?.setVideoId
-                database.transaction {
-                    move(viewModel.playlistId, from, to)
-                }
-                if (browseId != null && movedSetVideoId != null) {
-                    syncUtils.reorderSyncedPlaylist(
-                        playlistId = viewModel.playlistId,
-                        browseId = browseId,
-                        setVideoId = movedSetVideoId,
-                        successorSetVideoId = successorSetVideoId,
-                    )
-                }
+            dragInfo?.let { drag ->
+                val finalRowIds = mutableSongs.map { it.map.id }
                 dragInfo = null
+                savingOrder = true
+                val playlistId = viewModel.playlistId
+                database.query {
+                    var saved = false
+                    try {
+                        val remoteMove = playlistTransaction {
+                            val rows = playlistSongsBlocking(playlistId)
+                            val positions = drag.resolve(
+                                finalRowIds,
+                                rows.map { PlaylistOrderRow(it.map.id, it.map.position) },
+                            ) ?: return@playlistTransaction null
+                            val moved = rows.first { it.map.id == drag.movedRowId }.map
+                            move(playlistId, positions.first, positions.second)
+                            val successor = playlistSongsBlocking(playlistId)
+                                .firstOrNull { it.map.position > positions.second && it.map.setVideoId != null }
+                                ?.map?.setVideoId
+                            Triple(playlistEntityBlocking(playlistId)?.browseId, moved.setVideoId, successor)
+                        }
+                        saved = remoteMove != null
+                        if (remoteMove != null) {
+                            val (browseId, movedSetVideoId, successorSetVideoId) = remoteMove
+                            if (browseId != null && movedSetVideoId != null) {
+                                syncUtils.reorderSyncedPlaylist(playlistId, browseId, movedSetVideoId, successorSetVideoId)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.e("LocalPlaylistScreen", "Unable to save playlist order", e)
+                    } finally {
+                        coroutineScope.launch {
+                            if (!saved) {
+                                mutableSongs.clear()
+                                mutableSongs.addAll(songs)
+                            }
+                            savingOrder = false
+                        }
+                    }
+                }
             }
         }
     }
