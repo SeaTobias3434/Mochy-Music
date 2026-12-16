@@ -22,9 +22,34 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-disabled: true
-      - name: Install the project's exact NDK
+      - name: Prepare Android NDK (exact version preferred)
         run: |
-          sdkmanager --install 'ndk;27.0.12077973' || sdkmanager --install 'ndk;27.0.12077973'
+          set -euo pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls -l "$ANDROID_HOME/ndk"
+          if [ -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties" ]; then
+            echo "Required NDK is already installed."
+          else
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMANAGER" ]; then
+              SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+            fi
+            if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+              timeout 300 "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install 'ndk;27.0.12077973' || true
+            fi
+            if [ ! -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties" ]; then
+              test -f "$ANDROID_HOME/ndk/27.3.13750724/source.properties"
+              echo "::warning::Exact NDK unavailable; using preinstalled 27.3.13750724 only in this runner checkout for Kotlin validation, not changing the Git repository."
+              sed -i 's/ndkVersion = "27.0.12077973"/ndkVersion = "27.3.13750724"/' app/build.gradle.kts
+              grep 'ndkVersion =' app/build.gradle.kts
+            fi
+          fi
+      - name: Prepare debug keystore
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
       - name: Compile arm64 FOSS debug Kotlin
         run: |
           chmod +x gradlew
